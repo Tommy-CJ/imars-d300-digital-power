@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# Local/vendor firmware and captured assets are intentionally not published.
+vendor/*
+!vendor/README.md
+firmware/*.bin
+firmware/*.exe
+firmware/*.elf
+firmware/*.o
+data/*.pcap
+*.bin
+*.elf
+*.o
+*.exe
+*.pcap
+*.pcapng
+
+# Generated test artefacts.
+.coverage
+htmlcov/
+.pytest_cache/

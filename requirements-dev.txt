@@ -1,0 +1,3 @@
+-r requirements.txt
+pyelftools>=0.33,<0.34
+pyinstaller>=6.22,<7
