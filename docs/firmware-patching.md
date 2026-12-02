@@ -48,6 +48,18 @@ python .\src\build_patched_firmware.py `
 build/imars_d300_runtime_control_UNTESTED.bin
 ```
 
+加 `--usb-diagnostics` 可构建 `imars_d300_usb_diagnostics_UNTESTED.bin`。
+该版在 USB 复位标志等待处设置 32768 次轮询上限，随后继续原端点恢复流程。它提供只读
+`0x77` 快照，返回 USB 模式标志、PC 通信任务状态、已有的中断与 ESOF 计数、帧号和端点寄存器。
+运行 `python .\src\imars_hid_restart_diagnostic.py --count 24 --firmware-diagnostics --output reboot.jsonl`
+可在输出关闭时记录应用重启、快照和恢复结果。固件快照在 HID 恢复后读取，持续失联期间可用
+Windows USB ETW 记录主机侧事件。
+
+在上述诊断版构建命令上加 `--usb-recovery` 可生成 `imars_d300_usb_recovery_UNTESTED.bin`。
+此候选在 `0x08032974` 跳过连续 ESOF 后的外设自复位和端点寄存器回写，继续原有的计数清零
+和唤醒处理。主机总线 Reset 的回调独立保留。刷写后用 `0x77` 回读确认
+`esof_self_reset_bypassed` 为真，再在输出关闭时重复应用重启。设备在持续失联时需要先恢复 USB 或进入原厂引导器，才能刷写该候选。
+
 构建过程：
 
 1. 校验原厂镜像 SHA-256；

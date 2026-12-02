@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import struct
 import time
+from collections.abc import Callable
 
 import hid
 
@@ -80,6 +81,7 @@ def set_output(
     voltage_units: int | None = None,
     current_units: int | None = None,
     wait: bool = True,
+    before_start: Callable[[], None] | None = None,
 ) -> None:
     if enabled:
         enter_power(device, channel)
@@ -109,6 +111,8 @@ def set_output(
     elif readback(device, channel)[5] not in (POWER_OPERATION, 0x01000106):
         raise RuntimeError("Channel is not in digital power mode")
     command = 0x72 if enabled else 0x73
+    if enabled and before_start is not None:
+        before_start()
     response = request(device, bytes((command, channel, 0, 0)))
     if response != bytes((command,)):
         raise RuntimeError(f"Output command rejected: {response.hex(' ')}")

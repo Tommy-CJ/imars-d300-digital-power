@@ -6,9 +6,9 @@
 .type usb_mode_override, %function
 .thumb_func
 usb_mode_override:
-    push {lr}
+    push {r4, lr}
     bl original_mode_query
     movs r0, #1
-    pop {pc}
+    pop {r4, pc}
 
 .equ original_mode_query, 0x0802D9C4

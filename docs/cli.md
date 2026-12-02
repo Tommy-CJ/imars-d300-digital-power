@@ -22,9 +22,12 @@ python .\src\imars_power_cli.py status
 ```
 
 - `status`：只读两路。
+- `monitor --count 120 --interval 0.5`：用同一个 HID 连接定时读取两路，每次输出一行 JSON。通信失败时退出并报告错误。
 - `enter`：处理页面切换并进入指定通道。
+- 应用重启后，CLI 会在等待窗口内重新连接并确认两路遥测。Windows 枚举成功但设备始终不响应时，返回 `hid_runtime_not_ready`，本次流程在进入数字电源页前中止。
 - `set`：可只给电压或限流，适用于输出关闭或运行中；写入后回读确认。
 - `start`：必须同时给电压和限流。启动前确认目标值，启动后确认实测电压升起且运行限流匹配。启动已发送而确认失败时，CLI 会尝试停止输出。运行限流同步需要与本版 CLI 配套的运行控制固件。
+- `start` 确认期间遇到可恢复的 HID 错误时，只重连一次并继续回读，避免重复启动。成功响应以 `start_readback_reconnected` 记录是否发生重连。启动应答或回读最终失败时，JSON 的 `failure_stage` 区分 `start_acknowledgment` 和 `start_readback`。关断无法确认时，`stop_error` 单独保留错误，并返回 `output_may_still_be_on: true`。
 - `stop`：发送停止并等待低电压。
 - `cycle`：启动、保持并停止。
 - `program`：一个进程执行 JSON 步骤，仅在本进程确实发出启动命令后，于退出时尝试停止。

@@ -24,6 +24,10 @@ KEY_HOOK_ADDRESS = 0x0802D932
 KEY_HANDLER_ADDRESS = 0x0805E100
 UI_HOOK_ADDRESS = 0x0802BA74
 UI_HANDLER_ADDRESS = 0x0805E500
+USB_DIAGNOSTICS_ADDRESS = 0x0805E700
+USB_RESET_WAIT_ADDRESS = 0x080329B0
+USB_ESOF_RESET_ADDRESS = 0x08032974
+USB_ESOF_CONTINUE_ADDRESS = 0x080329CC
 EXPECTED_SHA256 = "e452dbb01ad3e1b4f70bdf83850dc0e0d15b1b96392cee9ccacf1d921f244b37"
 HOOK_SOURCE = ROOT / "firmware" / "hooks"
 
@@ -36,12 +40,14 @@ def text_section(path: Path, address: int) -> bytes:
         return section.data()
 
 
-def assemble(name: str, address: int, build_dir: Path) -> Path:
+def assemble(name: str, address: int, build_dir: Path, *, definitions: tuple[str, ...] = ()) -> Path:
     source = HOOK_SOURCE / f"{name}.s"
     object_path = build_dir / f"{name}.o"
     elf_path = build_dir / f"{name}.elf"
     subprocess.run(
-        ["arm-none-eabi-as", "-mcpu=cortex-m4", "-mthumb", "-o", str(object_path), str(source)],
+        ["arm-none-eabi-as", "-mcpu=cortex-m4", "-mthumb",
+         *[f"--defsym={definition}=1" for definition in definitions],
+         "-o", str(object_path), str(source)],
         check=True,
     )
     subprocess.run(
@@ -51,13 +57,31 @@ def assemble(name: str, address: int, build_dir: Path) -> Path:
     return elf_path
 
 
+def skip_esof_reset(image: bytearray) -> None:
+    offset = USB_ESOF_RESET_ADDRESS - BASE
+    if image[offset:offset + 8] != bytes.fromhex("28 68 00 07 2a d4 28 68"):
+        raise ValueError("Unexpected original ESOF reset branch")
+    displacement = USB_ESOF_CONTINUE_ADDRESS - (USB_ESOF_RESET_ADDRESS + 4)
+    if displacement % 2 or not -2048 <= displacement <= 2046:
+        raise ValueError("ESOF continuation is outside the Thumb branch range")
+    struct.pack_into("<H", image, offset, 0xE000 | ((displacement // 2) & 0x7FF))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_BUILD)
     parser.add_argument("--virtual-key", action="store_true")
     parser.add_argument("--runtime-control", action="store_true")
+    parser.add_argument("--usb-diagnostics", action="store_true",
+                        help="add runtime USB telemetry and bound the USB reset wait")
+    parser.add_argument("--usb-recovery", action="store_true",
+                        help="preserve host reset handling and skip the device's legacy ESOF self-reset")
     arguments = parser.parse_args()
+    if arguments.usb_recovery and not arguments.usb_diagnostics:
+        parser.error("--usb-recovery requires --usb-diagnostics")
+    if arguments.usb_diagnostics and not arguments.runtime_control:
+        parser.error("--usb-diagnostics requires --runtime-control")
     if arguments.runtime_control:
         arguments.virtual_key = True
     arguments.output_dir.mkdir(parents=True, exist_ok=True)
@@ -99,7 +123,8 @@ def main() -> None:
             KEY_HOOK_ADDRESS,
         )
         key_handler = text_section(
-            assemble("imars_virtual_key_handler", KEY_HANDLER_ADDRESS, arguments.output_dir),
+            assemble("imars_virtual_key_handler", KEY_HANDLER_ADDRESS, arguments.output_dir,
+                     definitions=("usb_diagnostics_enabled",) if arguments.usb_diagnostics else ()),
             KEY_HANDLER_ADDRESS,
         )
         if len(key_hook) != 4 or BASE + len(image) != KEY_HANDLER_ADDRESS:
@@ -132,10 +157,37 @@ def main() -> None:
         image.extend(ui_handler)
         image.extend(bytes((-len(image)) % 0x20))
 
+    if arguments.usb_diagnostics:
+        if BASE + len(image) > USB_DIAGNOSTICS_ADDRESS:
+            raise ValueError("Runtime handler overlaps USB diagnostics")
+        image.extend(bytes(USB_DIAGNOSTICS_ADDRESS - BASE - len(image)))
+        diagnostics = text_section(
+            assemble("imars_usb_diagnostics", USB_DIAGNOSTICS_ADDRESS, arguments.output_dir,
+                     definitions=("usb_recovery_enabled",) if arguments.usb_recovery else ()),
+            USB_DIAGNOSTICS_ADDRESS,
+        )
+        reset_hook = text_section(
+            assemble("imars_usb_reset_wait_hook", USB_RESET_WAIT_ADDRESS, arguments.output_dir),
+            USB_RESET_WAIT_ADDRESS,
+        )
+        reset_hook_offset = USB_RESET_WAIT_ADDRESS - BASE
+        if len(reset_hook) != 6 or image[reset_hook_offset:reset_hook_offset + 6] != bytes.fromhex("6a 68 52 05 fc d5"):
+            raise ValueError("Unexpected original USB reset wait")
+        image[reset_hook_offset:reset_hook_offset + 6] = reset_hook
+        image.extend(diagnostics)
+        image.extend(bytes((-len(image)) % 0x20))
+
+    if arguments.usb_recovery:
+        skip_esof_reset(image)
+
     struct.pack_into("<I", image, 0x1C, len(image))
     struct.pack_into("<I", image, 0x20, image_checksum(image))
 
-    if arguments.runtime_control:
+    if arguments.usb_recovery:
+        destination = arguments.output_dir / "imars_d300_usb_recovery_UNTESTED.bin"
+    elif arguments.usb_diagnostics:
+        destination = arguments.output_dir / "imars_d300_usb_diagnostics_UNTESTED.bin"
+    elif arguments.runtime_control:
         destination = arguments.output_dir / "imars_d300_runtime_control_UNTESTED.bin"
     elif arguments.virtual_key:
         destination = arguments.output_dir / "imars_d300_virtual_key_UNTESTED.bin"

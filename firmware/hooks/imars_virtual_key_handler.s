@@ -22,6 +22,10 @@ virtual_key_handler:
     beq read_ui_state
     cmp lr, #0x76
     beq read_menu_object
+    .ifdef usb_diagnostics_enabled
+    cmp lr, #0x77
+    beq.w read_usb_diagnostics
+    .endif
     cmp lr, #0x71
     beq read_runtime_state
     b original_unknown
@@ -334,3 +338,4 @@ original_unknown:
 .equ original_event_enqueue, 0x0802BA0E
 .equ original_send_reply, 0x0802D7AA
 .equ original_unknown_continuation, 0x0802D936
+.equ read_usb_diagnostics, 0x0805E700

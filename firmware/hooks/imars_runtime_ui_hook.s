@@ -62,7 +62,11 @@ stop_event:
     ldr r0, [r6]
     ldr r4, =0x01000105
     cmp r0, r4
+    beq stop_output
+    ldr r4, =0x01000106
+    cmp r0, r4
     bne output_return
+stop_output:
     ldr r7, =0x2000152C
     movs r0, #0
     strb r0, [r6]

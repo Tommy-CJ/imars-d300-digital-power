@@ -32,6 +32,14 @@ class ProgramStep:
     seconds: float
 
 
+class StartFailure(RuntimeError):
+    def __init__(self, stage: str, cause: BaseException, stop_error: Exception | None):
+        super().__init__(str(cause) or "Interrupted")
+        self.stage = stage
+        self.cause = cause
+        self.stop_error = stop_error
+
+
 def parse_units(raw: str, minimum: int, maximum: int, label: str) -> int:
     try:
         value = Decimal(raw) * 10
@@ -93,6 +101,7 @@ class Session:
     def __init__(self) -> None:
         self.device: hid.device | None = None
         self.start_command_sent = False
+        self.start_readback_reconnected = False
 
     def __enter__(self) -> Session:
         self.connect()
@@ -141,12 +150,35 @@ class Session:
             })
         return {"ui": ui.hex(" "), "selected_channel": selected + 1, "channels": channels}
 
-    def wait_low(self, timeout: float = 8) -> None:
+    def wait_low(self, timeout: float = 8, *, after_reboot: bool = False) -> None:
         deadline = time.monotonic() + timeout
+        last_transport_error = None
+        consecutive_low = 0
+        required_low = 2 if after_reboot else 1
         while time.monotonic() < deadline:
-            if all(self.read(channel)[-1] < 1500 for channel in (0, 1)):
-                return
+            try:
+                voltages = [self.read(channel)[-1] for channel in (0, 1)]
+            except HidTransportError as error:
+                if not after_reboot or not error.retryable:
+                    raise
+                last_transport_error = error
+                consecutive_low = 0
+                self.close()
+                time.sleep(0.2)
+                continue
+            last_transport_error = None
+            if all(voltage < 1500 for voltage in voltages):
+                consecutive_low += 1
+                if consecutive_low >= required_low:
+                    return
+            else:
+                consecutive_low = 0
             time.sleep(0.1)
+        if last_transport_error is not None:
+            raise HidTransportError(
+                "hid_runtime_not_ready",
+                f"D300 did not answer runtime HID queries after reboot: {last_transport_error}",
+            ) from last_transport_error
         raise TimeoutError("Both channel voltages did not fall below 1.5 V")
 
     def enter(self, channel: int) -> None:
@@ -160,8 +192,7 @@ class Session:
             self.close()
             enter_bootloader()
             run_app()
-            self.connect()
-            self.wait_low()
+            self.wait_low(after_reboot=True)
         enter_power(self.device, channel)
 
     def set_target(self, channel: int, voltage: int | None, current: int | None) -> None:
@@ -192,30 +223,71 @@ class Session:
 
     def start(self, channel: int, voltage: int, current: int) -> None:
         self.start_command_sent = False
+        self.start_readback_reconnected = False
         self.enter(channel)
         if self.read(channel)[-1] >= 1500:
             raise RuntimeError("Voltage is already present; start was not repeated")
-        set_output(self.device, channel, True, voltage_units=voltage,
-                   current_units=current, wait=False)
-        self.start_command_sent = True
+
+        def mark_start_attempted() -> None:
+            self.start_command_sent = True
+
+        stage = "start_acknowledgment"
+        try:
+            set_output(self.device, channel, True, voltage_units=voltage,
+                       current_units=current, wait=False, before_start=mark_start_attempted)
+            stage = "start_readback"
+            self._verify_start(channel, voltage, current)
+        except BaseException as error:
+            if not self.start_command_sent:
+                raise
+            stop_error = None
+            try:
+                self.stop(channel)
+            except Exception as failure:
+                stop_error = failure
+            finally:
+                self.start_command_sent = False
+            raise StartFailure(stage, error, stop_error) from error
+
+    def _verify_start(self, channel: int, voltage: int, current: int) -> None:
         deadline = time.monotonic() + 12
         threshold = max(4500, voltage * 100 - 1000)
         while time.monotonic() < deadline:
-            state = self.read(channel)
+            time.sleep(0.1)
+            try:
+                state = self.read(channel)
+            except HidTransportError as error:
+                if self.start_readback_reconnected or not error.retryable:
+                    raise
+                self.start_readback_reconnected = True
+                self.close()
+                continue
             if state[-1] >= threshold:
                 if state[4] != current * 100:
                     raise RuntimeError(
                         f"Runtime current limit is {state[4] / 1000:g} A, expected {current / 10:g} A"
                     )
                 return
-            time.sleep(0.1)
         raise TimeoutError("Start was accepted, but output voltage was not confirmed")
 
     def stop(self, channel: int) -> None:
-        data = self.read(channel)
-        if data[5] == HOME_OPERATION and data[-1] < 1500:
-            return
-        set_output(self.device, channel, False, wait=False)
+        try:
+            self._stop_and_verify(channel)
+        except HidTransportError as error:
+            if not error.retryable:
+                raise
+            self.close()
+            self._stop_and_verify(channel)
+
+    def _stop_and_verify(self, channel: int) -> None:
+        self.connect()
+        reply = request(self.device, bytes((0x73, channel, 0, 0)))
+        if reply == b"\xe5":
+            state = self.read(channel)
+            if state[5] in (HOME_OPERATION, 0x01000100) and state[-1] < 1500:
+                return
+        if reply != b"\x73":
+            raise RuntimeError(f"Stop command rejected: {reply.hex(' ')}")
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if self.read(channel)[-1] < 1500:
@@ -241,6 +313,9 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="D300 digital power JSON CLI")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="read both channels")
+    monitor = commands.add_parser("monitor", help="read both channels repeatedly on one HID connection")
+    monitor.add_argument("--count", type=int, default=120)
+    monitor.add_argument("--interval", type=float, default=0.5, help="seconds between reads")
     for name in ("enter", "set", "start", "stop", "cycle", "program"):
         command = commands.add_parser(name)
         command.add_argument("--channel", type=int, choices=(1, 2), required=True)
@@ -253,6 +328,18 @@ def make_parser() -> argparse.ArgumentParser:
             command.add_argument("--file", type=Path, required=True)
             command.add_argument("--repeat", type=int, default=1)
     return parser
+
+
+def monitor_status(count, interval):
+    if not 1 <= count <= 10000:
+        raise ValueError("--count must be between 1 and 10000")
+    if not math.isfinite(interval) or not 0.25 <= interval <= 60:
+        raise ValueError("--interval must be between 0.25 and 60 seconds")
+    with exclusive_access(), Session() as session:
+        for sample in range(1, count + 1):
+            if sample > 1:
+                time.sleep(interval)
+            yield {"ok": True, "command": "monitor", "sample": sample, "status": session.status()}
 
 
 def run(arguments: argparse.Namespace) -> dict:
@@ -285,12 +372,7 @@ def run(arguments: argparse.Namespace) -> dict:
             elif arguments.command == "set":
                 session.set_target(channel, voltage, current)
             elif arguments.command == "start":
-                try:
-                    session.start(channel, voltage, current)
-                except BaseException:
-                    if session.start_command_sent:
-                        session.stop(channel)
-                    raise
+                session.start(channel, voltage, current)
             elif arguments.command == "stop":
                 session.stop(channel)
             elif arguments.command == "cycle":
@@ -306,12 +388,19 @@ def run(arguments: argparse.Namespace) -> dict:
                 finally:
                     if session.start_command_sent:
                         session.stop(channel)
-            return {"ok": True, "command": arguments.command, "status": session.status()}
+            response = {"ok": True, "command": arguments.command, "status": session.status()}
+            if arguments.command in ("start", "cycle", "program"):
+                response["start_readback_reconnected"] = session.start_readback_reconnected
+            return response
 
 
 def main() -> int:
     arguments = make_parser().parse_args()
     try:
+        if arguments.command == "monitor":
+            for result in monitor_status(arguments.count, arguments.interval):
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            return 0
         with contextlib.redirect_stdout(io.StringIO()):
             result = run(arguments)
         print(json.dumps(result, ensure_ascii=False))
@@ -320,8 +409,17 @@ def main() -> int:
             json.JSONDecodeError) as error:
         failure = {"ok": False, "command": arguments.command, "error": str(error) or "Interrupted",
                    "output_may_still_be_on": True}
-        if isinstance(error, HidTransportError):
-            failure["error_code"] = error.code
+        cause = error
+        if isinstance(error, StartFailure):
+            cause = error.cause
+            failure["failure_stage"] = error.stage
+            failure["output_may_still_be_on"] = error.stop_error is not None
+            if error.stop_error is not None:
+                failure["stop_error"] = str(error.stop_error)
+                if isinstance(error.stop_error, HidTransportError):
+                    failure["stop_error_code"] = error.stop_error.code
+        if isinstance(cause, HidTransportError):
+            failure["error_code"] = cause.code
         print(json.dumps(failure, ensure_ascii=False), file=sys.stderr)
         return 1
 
