@@ -27,17 +27,30 @@ EXPECTED_ORIGINAL_SHA256 = "e452dbb01ad3e1b4f70bdf83850dc0e0d15b1b96392cee9ccacf
 MODEL_NAME = b"Imars D300"
 
 
+class HidTransportError(OSError):
+    def __init__(self, code: str, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
 def read_packet(device: hid.device) -> tuple[int, int, bytes]:
-    response = bytearray(device.read(64, 5000))
+    try:
+        response = bytearray(device.read(64, 5000))
+    except OSError as error:
+        raise HidTransportError("hid_read_failed", f"D300 HID read failed: {error}") from error
     if not response:
-        raise TimeoutError("No HID response")
+        raise HidTransportError("hid_no_response", "D300 HID returned no response")
     if not response.startswith(b"\xA5" * 5):
         raise RuntimeError(f"Unexpected HID report: {response[:16].hex(' ')}")
     expected = 10 + response[7]
     while len(response) < expected:
-        more = device.read(64, 5000)
+        try:
+            more = device.read(64, 5000)
+        except OSError as error:
+            raise HidTransportError("hid_read_failed", f"D300 HID read failed: {error}") from error
         if not more:
-            raise TimeoutError("Incomplete HID response")
+            raise HidTransportError("hid_incomplete_response", "D300 HID response was incomplete")
         response.extend(more)
     try:
         return decode(response)
@@ -47,9 +60,12 @@ def read_packet(device: hid.device) -> tuple[int, int, bytes]:
 
 def exchange(device: hid.device, packet: bytes, expected_command: int | None = None) -> bytes:
     for report in split_reports(packet):
-        written = device.write(b"\x00" + report)
+        try:
+            written = device.write(b"\x00" + report)
+        except OSError as error:
+            raise HidTransportError("hid_write_failed", f"D300 HID write failed: {error}") from error
         if written != 65:
-            raise RuntimeError(f"Short HID write: {written}")
+            raise HidTransportError("hid_write_failed", f"D300 HID write returned {written}, expected 65 bytes")
     message_type, route, payload = read_packet(device)
     if message_type != 0x20 or route != 0x11:
         raise RuntimeError(f"Unexpected reply header: {message_type:02X} {route:02X}")

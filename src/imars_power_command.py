@@ -98,8 +98,14 @@ def set_output(
             response = request(device, struct.pack("<BBBBH", 0x70, channel, kind, 0, units))
             if response != b"\x70":
                 raise RuntimeError(f"Target initialization rejected: {response.hex(' ')}")
-        if readback(device, channel)[3] != voltage_units * 100:
-            raise RuntimeError("Runtime voltage target did not initialize")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            targets = readback(device, channel)
+            if targets[3] == voltage_units * 100 and targets[2] == current_units * 100:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("Startup voltage or saved current limit did not initialize")
     elif readback(device, channel)[5] not in (POWER_OPERATION, 0x01000106):
         raise RuntimeError("Channel is not in digital power mode")
     command = 0x72 if enabled else 0x73

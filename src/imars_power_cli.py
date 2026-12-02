@@ -18,6 +18,7 @@ from pathlib import Path
 import hid
 
 from imars_enter_bootloader import main as enter_bootloader
+from imars_flash import HidTransportError
 from imars_pc import find_application
 from imars_power_command import HOME_OPERATION, POWER_OPERATION, enter_power, set_output, ui_state
 from imars_run_app import main as run_app
@@ -103,8 +104,13 @@ class Session:
     def connect(self) -> None:
         if self.device is not None:
             return
+        path = find_application()["path"]
         device = hid.device()
-        device.open_path(find_application()["path"])
+        try:
+            device.open_path(path)
+        except OSError as error:
+            device.close()
+            raise HidTransportError("hid_open_failed", f"Unable to open the D300 HID interface: {error}") from error
         self.device = device
 
     def close(self) -> None:
@@ -195,7 +201,12 @@ class Session:
         deadline = time.monotonic() + 12
         threshold = max(4500, voltage * 100 - 1000)
         while time.monotonic() < deadline:
-            if self.read(channel)[-1] >= threshold:
+            state = self.read(channel)
+            if state[-1] >= threshold:
+                if state[4] != current * 100:
+                    raise RuntimeError(
+                        f"Runtime current limit is {state[4] / 1000:g} A, expected {current / 10:g} A"
+                    )
                 return
             time.sleep(0.1)
         raise TimeoutError("Start was accepted, but output voltage was not confirmed")
@@ -258,13 +269,28 @@ def run(arguments: argparse.Namespace) -> dict:
     steps = (load_program(arguments.file, arguments.repeat)
              if arguments.command == "program" else None)
     with exclusive_access():
+        if arguments.command == "status":
+            try:
+                with Session() as session:
+                    return {"ok": True, "command": "status", "status": session.status()}
+            except HidTransportError as error:
+                if not error.retryable:
+                    raise
+            time.sleep(0.2)
+            with Session() as session:
+                return {"ok": True, "command": "status", "status": session.status()}
         with Session() as session:
             if arguments.command == "enter":
                 session.enter(channel)
             elif arguments.command == "set":
                 session.set_target(channel, voltage, current)
             elif arguments.command == "start":
-                session.start(channel, voltage, current)
+                try:
+                    session.start(channel, voltage, current)
+                except BaseException:
+                    if session.start_command_sent:
+                        session.stop(channel)
+                    raise
             elif arguments.command == "stop":
                 session.stop(channel)
             elif arguments.command == "cycle":
@@ -292,10 +318,11 @@ def main() -> int:
         return 0
     except (OSError, RuntimeError, TimeoutError, ValueError, KeyboardInterrupt,
             json.JSONDecodeError) as error:
-        print(json.dumps({"ok": False, "command": arguments.command,
-                          "error": str(error) or "Interrupted",
-                          "output_may_still_be_on": True},
-                         ensure_ascii=False), file=sys.stderr)
+        failure = {"ok": False, "command": arguments.command, "error": str(error) or "Interrupted",
+                   "output_may_still_be_on": True}
+        if isinstance(error, HidTransportError):
+            failure["error_code"] = error.code
+        print(json.dumps(failure, ensure_ascii=False), file=sys.stderr)
         return 1
 
 

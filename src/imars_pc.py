@@ -9,16 +9,30 @@ from pathlib import Path
 
 import hid
 
-from imars_flash import exchange
+from imars_flash import HidTransportError, exchange
 from imars_upgrade_protocol import frame
 
 
 def find_application() -> dict:
-    matches = [item for item in hid.enumerate(0x28E9, 0x0189)
-               if item.get("product_string") == "G6 Smart Charger"]
-    if len(matches) != 1:
-        raise RuntimeError(f"Expected one running D300 application, found {len(matches)}")
-    return matches[0]
+    try:
+        interfaces = hid.enumerate(0x28E9, 0x0189)
+    except OSError as error:
+        raise HidTransportError("hid_enumeration_failed", f"D300 HID enumeration failed: {error}") from error
+    if not interfaces:
+        raise HidTransportError("hid_not_present", "Windows did not expose a D300 HID interface (28E9:0189)")
+    products = [item.get("product_string") for item in interfaces]
+    matches = [item for item in interfaces if item.get("product_string") == "G6 Smart Charger"]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise HidTransportError("hid_ambiguous", f"Found {len(matches)} D300 application interfaces",
+                                retryable=False)
+    if "Grepow Smart Charger" in products and all(products):
+        raise HidTransportError("hid_bootloader", "D300 is in its USB bootloader")
+    if not all(products):
+        raise HidTransportError("hid_descriptor_unavailable", "D300 HID interface has an unreadable product string")
+    raise HidTransportError("hid_wrong_product", f"No D300 application interface among {products!r}",
+                            retryable=False)
 
 
 def request(device: hid.device, command: int, channel: int) -> bytes:

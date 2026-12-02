@@ -26,18 +26,22 @@ start_event:
     movs r0, #0x18
     mla r6, r5, r0, r6
     ldr r0, [r6]
-    ldr r4, =0x01000106
-    cmp r0, r4
-    beq stop_state_ok
     ldr r4, =0x01000105
     cmp r0, r4
     bne output_return
-stop_state_ok:
     ldr r0, =0x20008FA0
     ldr.w r0, [r0, r5, lsl #2]
     cbz r0, output_return
     ldr.w r0, [r0, #0xfc]
     cbz r0, output_return
+    ldr r0, =0x2000AAB4
+    add.w r0, r0, r5, lsl #1
+    ldrh r0, [r0, #0x50]
+    cmp r0, #100
+    blo output_return
+    cmp.w r0, #16000
+    bhi output_return
+    str r0, [r6, #8]
     ldr r7, =0x2000152C
     movs r0, #0
     strb r0, [r6, #0x16]
